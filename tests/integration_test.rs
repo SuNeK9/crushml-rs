@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crushml::engine::{run_crush, CrushConfig, CrushResult};
@@ -176,4 +176,146 @@ fn test_cli_missing_input_exits_nonzero() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
+}
+
+fn run_diff(baseline: &[TensorData], candidate: &[TensorData], json: bool) -> Output {
+    let dir = TempDir::new("crushml_diff");
+    let a = dir.path().join("baseline.safetensors");
+    let b = dir.path().join("candidate.safetensors");
+    write_safetensors(&a, baseline, None).unwrap();
+    write_safetensors(&b, candidate, None).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crushml"));
+    cmd.arg("diff").arg(a).arg(b);
+    if json {
+        cmd.arg("--json");
+    }
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+#[test]
+fn test_diff_reports_name_union_dtype_and_metrics() {
+    let baseline = [
+        TensorData::from_f32("weight", vec![2], &[1.0, 0.0]),
+        TensorData::from_f32("removed", vec![2], &[1.0, 2.0]),
+    ];
+    let candidate = [
+        TensorData::from_f32("added", vec![], &[5.0]),
+        TensorData {
+            name: "weight".into(),
+            dtype: DType::F16,
+            shape: vec![2],
+            raw: quantize_fp16_bytes(&[3.0, 4.0]),
+        },
+    ];
+    let output = run_diff(&baseline, &candidate, true);
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["name"], "added");
+    assert_eq!(rows[0]["status"], "missing_in_baseline");
+    assert_eq!(rows[0]["size_delta_bytes"], 4);
+    assert_eq!(rows[1]["name"], "removed");
+    assert_eq!(rows[1]["status"], "missing_in_candidate");
+    assert_eq!(rows[1]["size_delta_bytes"], -8);
+    for row in &rows[..2] {
+        assert!(row["cosine_similarity"].is_null());
+        assert!(row["max_abs_diff"].is_null());
+    }
+    let weight = &rows[2];
+    assert_eq!(weight["name"], "weight");
+    assert_eq!(weight["status"], "matched");
+    assert_eq!(weight["baseline_dtype"], "F32");
+    assert_eq!(weight["candidate_dtype"], "F16");
+    assert_eq!(weight["dtype_changed"], true);
+    assert_eq!(weight["size_delta_bytes"], -4);
+    assert!((weight["cosine_similarity"].as_f64().unwrap() - 0.6).abs() < 1e-12);
+    assert_eq!(weight["max_abs_diff"], 4.0);
+}
+
+#[test]
+fn test_diff_marks_incomparable_tensors_and_keeps_comparing() {
+    let baseline = [
+        TensorData::from_f32("ids", vec![1], &[1.0]),
+        TensorData::from_f32("reshaped", vec![1, 2], &[1.0, 2.0]),
+        TensorData::from_f32("tiny", vec![1], &[1e-20]),
+    ];
+    let candidate = [
+        TensorData {
+            name: "ids".into(),
+            dtype: DType::I64,
+            shape: vec![1],
+            raw: 1_i64.to_le_bytes().to_vec(),
+        },
+        TensorData::from_f32("reshaped", vec![2], &[1.0, 2.0]),
+        baseline[2].clone(),
+    ];
+    let output = run_diff(&baseline, &candidate, true);
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    for row in &rows[..2] {
+        assert_eq!(row["status"], "matched");
+        assert!(row["cosine_similarity"].is_null());
+        assert!(row["max_abs_diff"].is_null());
+    }
+    assert_eq!(rows[0]["reason"], "unsupported candidate dtype");
+    assert_eq!(rows[1]["reason"], "shape mismatch");
+    assert_eq!(rows[2]["cosine_similarity"], 1.0);
+    assert_eq!(rows[2]["max_abs_diff"], 0.0);
+
+    let output = run_diff(&baseline, &candidate, false);
+    let table = String::from_utf8(output.stdout).unwrap();
+    let ids = table.lines().find(|line| line.contains("ids")).unwrap();
+    assert!(ids.contains("F32 -> I64"));
+    assert!(ids.contains("unsupported candidate dtype"));
+    assert_eq!(ids.matches("N/A").count(), 2);
+    assert!(table.contains("shape mismatch"));
+    assert!(table.contains("1.000000"));
+}
+
+#[test]
+fn test_diff_distinguishes_undefined_metrics_from_zero() {
+    let mut partial = TensorData::from_f32("partial", vec![1], &[1.0]);
+    partial.raw.push(0);
+    let tensors = [
+        TensorData::from_f32("empty", vec![0], &[]),
+        TensorData::from_f32("nan", vec![1], &[f32::NAN]),
+        partial,
+        TensorData::from_f32("short", vec![2], &[1.0]),
+        TensorData::from_f32("zero", vec![1], &[0.0]),
+    ];
+    let output = run_diff(&tensors, &tensors, true);
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    for row in &rows {
+        assert_eq!(row["dtype_changed"], false);
+        assert!(row["cosine_similarity"].is_null());
+        assert!(row["reason"].is_string());
+    }
+    for row in &rows[..4] {
+        assert!(row["max_abs_diff"].is_null());
+    }
+    assert_eq!(rows[4]["max_abs_diff"], 0.0);
+}
+
+#[test]
+fn test_diff_compares_decodable_integer_values() {
+    let baseline = TensorData {
+        name: "weight".into(),
+        dtype: DType::I8,
+        shape: vec![1],
+        raw: vec![255], // -1 as a signed byte
+    };
+    let candidate = TensorData {
+        dtype: DType::U8,
+        raw: vec![2],
+        ..baseline.clone()
+    };
+    let output = run_diff(&[baseline], &[candidate], true);
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(rows[0]["size_delta_bytes"], 0);
+    assert_eq!(rows[0]["cosine_similarity"], -1.0);
+    assert_eq!(rows[0]["max_abs_diff"], 3.0);
 }

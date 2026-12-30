@@ -77,9 +77,22 @@ crushml run model.safetensors --ui
 # Machine-readable JSON output for CI pipelines
 crushml run model.safetensors --json
 
+# Compare checkpoints by tensor name
+crushml diff baseline.safetensors candidate.safetensors
+crushml diff baseline.safetensors candidate.safetensors --json
+
 # Re-open a saved run in the local studio
 crushml ui .crushml/run-1735550000/results.json
 ```
+
+`diff` lists each tensor once in name order. The dtype column goes from baseline to
+candidate. The byte delta is candidate payload size minus baseline payload size,
+counting a missing tensor as zero bytes. JSON returns an array with one object per tensor.
+
+Metrics compare stored values decoded as `f32` for matching shapes (F64, F32, F16,
+BF16, I8 and U8). Integer values are compared directly, without applying scale
+tensors. Unavailable metrics appear as `N/A` (`null` in JSON), with a missing
+status or a reason. A zero norm leaves only cosine similarity undefined.
 
 ---
 

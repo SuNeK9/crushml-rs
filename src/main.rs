@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::process;
 
 use clap::{Parser, Subcommand};
+use crushml::diff::diff_checkpoints;
 use crushml::engine::{format_bytes_kb, format_params, run_crush, CrushConfig};
 use crushml::server::serve_dashboard;
 
@@ -42,6 +43,16 @@ enum Commands {
         /// Port for --ui server.
         #[arg(long, default_value_t = 8586)]
         port: u16,
+    },
+    /// Compare two .safetensors checkpoints tensor by tensor.
+    Diff {
+        /// Original .safetensors checkpoint.
+        baseline: PathBuf,
+        /// Checkpoint to compare against the baseline.
+        candidate: PathBuf,
+        /// Emit machine-readable JSON to stdout.
+        #[arg(long)]
+        json: bool,
     },
     /// Open the local web studio for an existing results.json file.
     Ui {
@@ -133,6 +144,42 @@ fn main() {
                 {
                     eprintln!("Server error: {e}");
                     process::exit(1);
+                }
+            }
+        }
+        Commands::Diff {
+            baseline,
+            candidate,
+            json,
+        } => {
+            let rows = diff_checkpoints(&baseline, &candidate).unwrap_or_else(|e| {
+                eprintln!("Error: {e}");
+                process::exit(1);
+            });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows).unwrap());
+            } else {
+                println!(
+                    "{:<20} {:<12} {:>12} {:>10} {:>12}  Tensor",
+                    "Status", "DType", "Delta(bytes)", "CosineSim", "MaxAbsDiff"
+                );
+                for row in rows {
+                    let dtype = format!(
+                        "{} -> {}",
+                        row.baseline_dtype.unwrap_or("-"),
+                        row.candidate_dtype.unwrap_or("-")
+                    );
+                    let cosine = row.cosine_similarity.map(|v| format!("{v:.6}"));
+                    let max_diff = row.max_abs_diff.map(|v| format!("{v:.5e}"));
+                    let note = row.reason.map(|r| format!(" ({r})")).unwrap_or_default();
+                    println!(
+                        "{:<20} {dtype:<12} {:>+12} {:>10} {:>12}  {}{note}",
+                        row.status,
+                        row.size_delta_bytes,
+                        cosine.as_deref().unwrap_or("N/A"),
+                        max_diff.as_deref().unwrap_or("N/A"),
+                        row.name,
+                    );
                 }
             }
         }
