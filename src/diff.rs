@@ -94,6 +94,10 @@ fn compare_values(a: &TensorData, b: &TensorData) -> Result<(Option<f64>, f64), 
     if !norm_product.is_finite() || !dot.is_finite() {
         return Err("non-finite values");
     }
-    let cosine = (norm_product != 0.0).then(|| dot / norm_product);
+    let cosine = if norm_product != 0.0 {
+        Some(dot / norm_product)
+    } else {
+        None
+    };
     Ok((cosine, max_abs_diff(&x, &y)))
 }
